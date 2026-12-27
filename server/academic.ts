@@ -77,6 +77,54 @@ interface CrossRefItem {
   abstract?: string;
 }
 
+async function fetchWithTimeoutAndRateLimit(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs = 9000,
+  retries = 1
+): Promise<Response | null> {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { signal: controller.signal, headers });
+      if (res.status === 429 && attempt < retries) {
+        const retryAfterSec = Number(res.headers.get('retry-after')) || 1;
+        await new Promise((r) => setTimeout(r, Math.min(retryAfterSec * 1000, 2500)));
+        continue;
+      }
+      return res;
+    } catch {
+      if (attempt === retries) return null;
+      await new Promise((r) => setTimeout(r, 500));
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  return null;
+}
+
+export async function mapWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  delayMs: number,
+  worker: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await worker(items[idx], idx);
+      if (delayMs > 0 && nextIndex < items.length) {
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+  });
+  await Promise.all(runners);
+  return results;
+}
+
 export async function searchCrossRef(query: string, limit = 5): Promise<VerifiedPaper[]> {
   const clean = sanitizeQuery(query);
   if (!clean) return [];
@@ -86,18 +134,12 @@ export async function searchCrossRef(query: string, limit = 5): Promise<Verified
   url.searchParams.set('rows', String(Math.min(Math.max(limit, 1), 10)));
   url.searchParams.set('sort', 'relevance');
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 9000);
-
   try {
-    const res = await fetch(url.toString(), {
-      signal: controller.signal,
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': 'MAGI-Tactical-System/1.0 (mailto:research@magi-system.local)',
-      },
+    const res = await fetchWithTimeoutAndRateLimit(url.toString(), {
+      Accept: 'application/json',
+      'User-Agent': 'MAGI-Tactical-System/1.0 (mailto:research@magi-system.local)',
     });
-    if (!res.ok) return [];
+    if (!res || !res.ok) return [];
     const data = (await res.json()) as { message?: { items?: CrossRefItem[] } };
     const items = data.message?.items ?? [];
 
@@ -152,8 +194,6 @@ export async function searchCrossRef(query: string, limit = 5): Promise<Verified
       });
   } catch {
     return [];
-  } finally {
-    clearTimeout(timeout);
   }
 }
 
@@ -181,9 +221,6 @@ export async function searchSemanticScholar(
   url.searchParams.set('limit', String(Math.min(Math.max(limit, 1), 10)));
   url.searchParams.set('fields', 'title,authors,year,venue,externalIds,url,citationCount,abstract');
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 9000);
-
   const headers: Record<string, string> = {
     Accept: 'application/json',
     'User-Agent': 'MAGI-Tactical-System/1.0',
@@ -193,11 +230,8 @@ export async function searchSemanticScholar(
   }
 
   try {
-    const res = await fetch(url.toString(), {
-      signal: controller.signal,
-      headers,
-    });
-    if (!res.ok) return [];
+    const res = await fetchWithTimeoutAndRateLimit(url.toString(), headers);
+    if (!res || !res.ok) return [];
     const data = (await res.json()) as { data?: SemanticScholarPaper[] };
     const items = data.data ?? [];
 
@@ -239,8 +273,6 @@ export async function searchSemanticScholar(
       });
   } catch {
     return [];
-  } finally {
-    clearTimeout(timeout);
   }
 }
 

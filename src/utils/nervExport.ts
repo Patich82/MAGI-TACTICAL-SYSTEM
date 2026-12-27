@@ -34,6 +34,19 @@ function triggerDownload(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function sanitizePdfText(input: string): string {
+  return input
+    .replace(/[\u30FB\u00B7]/g, '-')
+    .replace(/[\u2014\u2013]/g, '--')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/\u2022/g, '-')
+    .replace(/\u2192/g, '->')
+    .replace(/\u2265/g, '>=')
+    .replace(/\u2264/g, '<=')
+    .replace(/\u2026/g, '...');
+}
+
 function slugifyFilename(base: string, ext: string): string {
   const clean = base
     .toLowerCase()
@@ -172,7 +185,9 @@ export function exportConsensusReportPdf(payload: ConsensusReportPayload): void 
   pdf.setFont('helvetica', 'normal');
   pdf.setFontSize(10);
   pdf.setTextColor(25, 25, 25);
-  const dilemmaText = payload.deliberation?.dilemma || payload.dilemmaFallback || 'Emergency Tactical Simulation';
+  const dilemmaText = sanitizePdfText(
+    payload.deliberation?.dilemma || payload.dilemmaFallback || 'Emergency Tactical Simulation'
+  );
   const dilemmaLines = pdf.splitTextToSize(dilemmaText, maxWidth);
   ensureSpace(dilemmaLines.length * 14 + 16);
   pdf.text(dilemmaLines, margin, y);
@@ -243,7 +258,7 @@ export function exportConsensusReportPdf(payload: ConsensusReportPayload): void 
       y += 12;
 
       pdf.setFont('helvetica', 'normal');
-      const sumLines = pdf.splitTextToSize(nodeData.phase1Summary, maxWidth - 8);
+      const sumLines = pdf.splitTextToSize(sanitizePdfText(nodeData.phase1Summary), maxWidth - 8);
       ensureSpace(sumLines.length * 12 + 12);
       pdf.text(sumLines, margin + 4, y);
       y += sumLines.length * 12 + 8;
@@ -254,7 +269,7 @@ export function exportConsensusReportPdf(payload: ConsensusReportPayload): void 
         y += 12;
         pdf.setFont('helvetica', 'normal');
         for (const arg of nodeData.phase1Arguments) {
-          const lines = pdf.splitTextToSize(`• ${arg}`, maxWidth - 14);
+          const lines = pdf.splitTextToSize(`- ${sanitizePdfText(arg)}`, maxWidth - 14);
           ensureSpace(lines.length * 12 + 6);
           pdf.text(lines, margin + 10, y);
           y += lines.length * 12 + 3;
@@ -267,7 +282,7 @@ export function exportConsensusReportPdf(payload: ConsensusReportPayload): void 
         pdf.text('Phase 2 Cross-Examination & Final Rationale:', margin + 4, y);
         y += 12;
         pdf.setFont('helvetica', 'normal');
-        const rebLines = pdf.splitTextToSize(nodeData.phase2Rebuttal, maxWidth - 8);
+        const rebLines = pdf.splitTextToSize(sanitizePdfText(nodeData.phase2Rebuttal), maxWidth - 8);
         ensureSpace(rebLines.length * 12 + 10);
         pdf.text(rebLines, margin + 4, y);
         y += rebLines.length * 12 + 12;
@@ -320,7 +335,7 @@ export function exportConsensusReportPdf(payload: ConsensusReportPayload): void 
     pdf.text('No external academic citations attached to this deliberation.', margin + 4, y);
   } else {
     for (const paper of payload.verifiedEvidence) {
-      const refLines = pdf.splitTextToSize(paper.apa7, maxWidth - 16);
+      const refLines = pdf.splitTextToSize(sanitizePdfText(paper.apa7), maxWidth - 16);
       ensureSpace(refLines.length * 12 + 10);
       pdf.text(refLines, margin + 4, y);
       y += refLines.length * 12 + 8;
@@ -672,19 +687,19 @@ export function exportSynthesizedDocPdf(doc: GeneratedDocument): void {
   pdf.setFont('helvetica', 'bold');
   pdf.setFontSize(16);
   pdf.setTextColor(15, 15, 15);
-  const titleLines = pdf.splitTextToSize(doc.title, maxWidth);
+  const titleLines = pdf.splitTextToSize(sanitizePdfText(doc.title), maxWidth);
   pdf.text(titleLines, margin, y);
   y += titleLines.length * 20 + 4;
 
   pdf.setFont('courier', 'normal');
   pdf.setFontSize(9);
   pdf.setTextColor(150, 75, 0);
-  pdf.text(doc.subtitle, margin, y);
+  pdf.text(sanitizePdfText(doc.subtitle), margin, y);
   y += 22;
 
   // Executive Summary
   pdf.setFillColor(248, 245, 240);
-  const sumLines = pdf.splitTextToSize(doc.executiveSummary, maxWidth - 20);
+  const sumLines = pdf.splitTextToSize(sanitizePdfText(doc.executiveSummary), maxWidth - 20);
   const sumBoxHeight = sumLines.length * 13 + 26;
   ensureSpace(sumBoxHeight + 12);
   pdf.rect(margin, y, maxWidth, sumBoxHeight, 'F');
@@ -703,7 +718,7 @@ export function exportSynthesizedDocPdf(doc: GeneratedDocument): void {
     pdf.setFont('helvetica', 'bold');
     pdf.setFontSize(11.5);
     pdf.setTextColor(20, 20, 20);
-    pdf.text(section.heading, margin, y);
+    pdf.text(sanitizePdfText(section.heading), margin, y);
     y += 16;
 
     pdf.setFont('helvetica', 'normal');
@@ -711,7 +726,7 @@ export function exportSynthesizedDocPdf(doc: GeneratedDocument): void {
     pdf.setTextColor(35, 35, 35);
     const bodyParagraphs = section.body.split(/\n+/).filter(Boolean);
     for (const para of bodyParagraphs) {
-      const lines = pdf.splitTextToSize(para, maxWidth);
+      const lines = pdf.splitTextToSize(sanitizePdfText(para), maxWidth);
       ensureSpace(lines.length * 13.5 + 10);
       pdf.text(lines, margin, y);
       y += lines.length * 13.5 + 8;
@@ -730,7 +745,7 @@ export function exportSynthesizedDocPdf(doc: GeneratedDocument): void {
     pdf.setFontSize(9);
     pdf.setTextColor(25, 25, 25);
     for (const ref of doc.referencesApa7) {
-      const lines = pdf.splitTextToSize(ref, maxWidth - 10);
+      const lines = pdf.splitTextToSize(sanitizePdfText(ref), maxWidth - 10);
       ensureSpace(lines.length * 12 + 10);
       pdf.text(lines, margin, y);
       y += lines.length * 12 + 8;

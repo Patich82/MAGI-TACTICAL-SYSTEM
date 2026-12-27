@@ -1,5 +1,5 @@
 import { Type } from '@google/genai';
-import { getGeminiClient, withRetry } from './gemini.ts';
+import { formatGeminiError, getGeminiClient, safeParseJson, withRetry } from './gemini.ts';
 import { formatVerifiedEvidenceBlock, searchAcademicEvidence } from './academic.ts';
 import type {
   AllowedModel,
@@ -93,16 +93,12 @@ export async function extractAcademicQueries(
     })
   );
 
-  try {
-    const parsed = JSON.parse(response.text ?? '{}') as { queries?: string[] };
-    const list = (parsed.queries ?? [])
-      .map((q) => q.trim())
-      .filter((q) => q.length >= 3)
-      .slice(0, 3);
-    return list.length > 0 ? list : [dilemma.slice(0, 100)];
-  } catch {
-    return [dilemma.slice(0, 100)];
-  }
+  const parsed = safeParseJson<{ queries?: string[] }>(response.text, {});
+  const list = (parsed.queries ?? [])
+    .map((q) => q.trim())
+    .filter((q) => q.length >= 3)
+    .slice(0, 3);
+  return list.length > 0 ? list : [dilemma.slice(0, 100)];
 }
 
 function buildContextPayload(docs: ActiveDocContext[], evidence: VerifiedPaper[], academicGrounding: boolean): string {
@@ -130,7 +126,23 @@ function buildContextPayload(docs: ActiveDocContext[], evidence: VerifiedPaper[]
   return parts.join('\n\n');
 }
 
+function resolveMoonshotChatEndpoint(): string {
+  const rawBase = (process.env.MOONSHOT_BASE_URL || 'https://api.moonshot.cn/v1').trim();
+  const cleanBase = rawBase
+    .replace(/\/+$/, '')
+    .replace(/\/chat\/completions$/i, '')
+    .replace(/\/v1\/v1$/i, '/v1');
+  return cleanBase.endsWith('/v1')
+    ? `${cleanBase}/chat/completions`
+    : `${cleanBase}/v1/chat/completions`;
+}
+
+function getMoonshotApiKey(): string | undefined {
+  return process.env.MOONSHOT_API_KEY?.trim() || process.env.KIMI_API_KEY?.trim() || undefined;
+}
+
 async function runOptionalOpenAiCompatible(
+  providerLabel: string,
   endpoint: string,
   apiKey: string,
   modelName: string,
@@ -156,12 +168,19 @@ async function runOptionalOpenAiCompatible(
         ],
       }),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      console.warn(
+        `[MAGI_ENGINE] ${providerLabel} returned HTTP ${res.status}; falling back to Gemini core.`
+      );
+      return null;
+    }
     const data = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
     };
     return data.choices?.[0]?.message?.content ?? null;
-  } catch {
+  } catch (err) {
+    const reason = err instanceof Error && err.name === 'AbortError' ? 'timeout (18s)' : 'network error';
+    console.warn(`[MAGI_ENGINE] ${providerLabel} failed (${reason}); falling back to Gemini core.`);
     return null;
   } finally {
     clearTimeout(timeout);
@@ -177,63 +196,58 @@ async function executePhase1Node(
   const profile = NODE_PROFILES[nodeId];
   const prompt = `DELIBERATION DIRECTIVE:\n${dilemma}\n\n${contextPayload}\n\nPerform PHASE 1 INDEPENDENT EVALUATION as ${profile.codeName}. Respond in the same language as the DELIBERATION DIRECTIVE (while keeping vote strictly "AFFIRMATIVE" or "NEGATIVE"). Return valid JSON with keys: vote ("AFFIRMATIVE" | "NEGATIVE"), confidence (integer 50-99), summary (concise 2-3 sentence executive stance), arguments (array of 3 crisp points), risks (array of 2-3 key risks/caveats), citedSources (array of exact [EV-n] / [DOC-n] citations used, or empty array if none).`;
 
-  // Optional external routing if user configured server secrets for DeepSeek or Kimi
-  if (nodeId === 'MELCHIOR' && process.env.DEEPSEEK_API_KEY) {
+  // Optional external routing if user configured server secrets for DeepSeek or Kimi/Moonshot
+  if (nodeId === 'MELCHIOR' && process.env.DEEPSEEK_API_KEY?.trim()) {
     const external = await runOptionalOpenAiCompatible(
+      'DEEPSEEK',
       'https://api.deepseek.com/chat/completions',
-      process.env.DEEPSEEK_API_KEY,
+      process.env.DEEPSEEK_API_KEY.trim(),
       'deepseek-chat',
       profile.systemDirective,
       prompt
     );
     if (external) {
-      try {
-        const parsed = JSON.parse(external) as Partial<Phase1NodeOutput>;
-        if (parsed.vote === 'AFFIRMATIVE' || parsed.vote === 'NEGATIVE') {
-          return {
-            engineUsed: 'DEEPSEEK API',
-            output: {
-              vote: parsed.vote,
-              confidence: Math.min(99, Math.max(50, Number(parsed.confidence) || 82)),
-              summary: parsed.summary || 'Evaluation complete.',
-              arguments: Array.isArray(parsed.arguments) ? parsed.arguments.slice(0, 4) : [],
-              risks: Array.isArray(parsed.risks) ? parsed.risks.slice(0, 4) : [],
-              citedSources: Array.isArray(parsed.citedSources) ? parsed.citedSources.slice(0, 6) : [],
-            },
-          };
-        }
-      } catch {
-        // fallback cleanly to Gemini
+      const parsed = safeParseJson<Partial<Phase1NodeOutput>>(external, {});
+      if (parsed.vote === 'AFFIRMATIVE' || parsed.vote === 'NEGATIVE') {
+        return {
+          engineUsed: 'DEEPSEEK API',
+          output: {
+            vote: parsed.vote,
+            confidence: Math.min(99, Math.max(50, Number(parsed.confidence) || 82)),
+            summary: parsed.summary || 'Evaluation complete.',
+            arguments: Array.isArray(parsed.arguments) ? parsed.arguments.slice(0, 4) : [],
+            risks: Array.isArray(parsed.risks) ? parsed.risks.slice(0, 4) : [],
+            citedSources: Array.isArray(parsed.citedSources) ? parsed.citedSources.slice(0, 6) : [],
+          },
+        };
       }
     }
   }
 
-  if (nodeId === 'CASPER' && process.env.KIMI_API_KEY) {
+  const moonshotKey = getMoonshotApiKey();
+  if (nodeId === 'CASPER' && moonshotKey) {
     const external = await runOptionalOpenAiCompatible(
-      'https://api.moonshot.cn/v1/chat/completions',
-      process.env.KIMI_API_KEY,
+      'KIMI/MOONSHOT',
+      resolveMoonshotChatEndpoint(),
+      moonshotKey,
       'moonshot-v1-8k',
       profile.systemDirective,
       prompt
     );
     if (external) {
-      try {
-        const parsed = JSON.parse(external) as Partial<Phase1NodeOutput>;
-        if (parsed.vote === 'AFFIRMATIVE' || parsed.vote === 'NEGATIVE') {
-          return {
-            engineUsed: 'KIMI API',
-            output: {
-              vote: parsed.vote,
-              confidence: Math.min(99, Math.max(50, Number(parsed.confidence) || 82)),
-              summary: parsed.summary || 'Evaluation complete.',
-              arguments: Array.isArray(parsed.arguments) ? parsed.arguments.slice(0, 4) : [],
-              risks: Array.isArray(parsed.risks) ? parsed.risks.slice(0, 4) : [],
-              citedSources: Array.isArray(parsed.citedSources) ? parsed.citedSources.slice(0, 6) : [],
-            },
-          };
-        }
-      } catch {
-        // fallback cleanly to Gemini
+      const parsed = safeParseJson<Partial<Phase1NodeOutput>>(external, {});
+      if (parsed.vote === 'AFFIRMATIVE' || parsed.vote === 'NEGATIVE') {
+        return {
+          engineUsed: 'KIMI API',
+          output: {
+            vote: parsed.vote,
+            confidence: Math.min(99, Math.max(50, Number(parsed.confidence) || 82)),
+            summary: parsed.summary || 'Evaluation complete.',
+            arguments: Array.isArray(parsed.arguments) ? parsed.arguments.slice(0, 4) : [],
+            risks: Array.isArray(parsed.risks) ? parsed.risks.slice(0, 4) : [],
+            citedSources: Array.isArray(parsed.citedSources) ? parsed.citedSources.slice(0, 6) : [],
+          },
+        };
       }
     }
   }
@@ -262,7 +276,7 @@ async function executePhase1Node(
     })
   );
 
-  const parsed = JSON.parse(response.text ?? '{}') as Partial<Phase1NodeOutput>;
+  const parsed = safeParseJson<Partial<Phase1NodeOutput>>(response.text, {});
   const vote: NodeVote = parsed.vote === 'NEGATIVE' ? 'NEGATIVE' : 'AFFIRMATIVE';
   return {
     engineUsed: `${model.toUpperCase()} (${profile.nodeId === 'BALTHASAR' ? 'NATIVE' : 'UNIFIED CORE'})`,
@@ -294,7 +308,56 @@ async function executePhase2Node(
     .join('\n\n');
 
   const own = phase1Map[nodeId];
-  const prompt = `DELIBERATION DIRECTIVE:\n${dilemma}\n\n${contextPayload}\n\nYOUR PHASE 1 STANCE (${profile.codeName}):\nVote: ${own.vote} (${own.confidence}%)\nSummary: ${own.summary}\n\nPEER MAGI NODES PHASE 1 POSITIONS:\n${peers}\n\nPerform PHASE 2 CROSS-EXAMINATION & FINAL BINDING VOTE. Directly engage with peer arguments or dissent, maintain your distinct cognitive persona (${profile.archetype}), decide whether to uphold or revise your vote, and keep citations strictly within [VERIFIED_EVIDENCE] or [UPLOADED_DOCUMENTS]. Respond in the same language as the DELIBERATION DIRECTIVE.`;
+  const prompt = `DELIBERATION DIRECTIVE:\n${dilemma}\n\n${contextPayload}\n\nYOUR PHASE 1 STANCE (${profile.codeName}):\nVote: ${own.vote} (${own.confidence}%)\nSummary: ${own.summary}\n\nPEER MAGI NODES PHASE 1 POSITIONS:\n${peers}\n\nPerform PHASE 2 CROSS-EXAMINATION & FINAL BINDING VOTE. Directly engage with peer arguments or dissent, maintain your distinct cognitive persona (${profile.archetype}), decide whether to uphold or revise your vote, and keep citations strictly within [VERIFIED_EVIDENCE] or [UPLOADED_DOCUMENTS]. Respond in the same language as the DELIBERATION DIRECTIVE. Return valid JSON with keys: finalVote ("AFFIRMATIVE" | "NEGATIVE"), finalConfidence (integer 50-99), rebuttal (concise rebuttal and final rationale), citedSources (array of strings).`;
+
+  if (nodeId === 'MELCHIOR' && process.env.DEEPSEEK_API_KEY?.trim()) {
+    const external = await runOptionalOpenAiCompatible(
+      'DEEPSEEK',
+      'https://api.deepseek.com/chat/completions',
+      process.env.DEEPSEEK_API_KEY.trim(),
+      'deepseek-chat',
+      profile.systemDirective,
+      prompt
+    );
+    if (external) {
+      const parsed = safeParseJson<Partial<Phase2NodeOutput>>(external, {});
+      if (parsed.finalVote === 'AFFIRMATIVE' || parsed.finalVote === 'NEGATIVE') {
+        return {
+          finalVote: parsed.finalVote,
+          finalConfidence: Math.min(99, Math.max(50, Number(parsed.finalConfidence) || own.confidence)),
+          rebuttal: parsed.rebuttal || own.summary,
+          citedSources: Array.from(
+            new Set([...(own.citedSources ?? []), ...(Array.isArray(parsed.citedSources) ? parsed.citedSources : [])])
+          ).slice(0, 8),
+        };
+      }
+    }
+  }
+
+  const moonshotKey = getMoonshotApiKey();
+  if (nodeId === 'CASPER' && moonshotKey) {
+    const external = await runOptionalOpenAiCompatible(
+      'KIMI/MOONSHOT',
+      resolveMoonshotChatEndpoint(),
+      moonshotKey,
+      'moonshot-v1-8k',
+      profile.systemDirective,
+      prompt
+    );
+    if (external) {
+      const parsed = safeParseJson<Partial<Phase2NodeOutput>>(external, {});
+      if (parsed.finalVote === 'AFFIRMATIVE' || parsed.finalVote === 'NEGATIVE') {
+        return {
+          finalVote: parsed.finalVote,
+          finalConfidence: Math.min(99, Math.max(50, Number(parsed.finalConfidence) || own.confidence)),
+          rebuttal: parsed.rebuttal || own.summary,
+          citedSources: Array.from(
+            new Set([...(own.citedSources ?? []), ...(Array.isArray(parsed.citedSources) ? parsed.citedSources : [])])
+          ).slice(0, 8),
+        };
+      }
+    }
+  }
 
   const ai = getGeminiClient();
   const response = await withRetry(() =>
@@ -318,10 +381,10 @@ async function executePhase2Node(
     })
   );
 
-  const parsed = JSON.parse(response.text ?? '{}') as Partial<Phase2NodeOutput>;
+  const parsed = safeParseJson<Partial<Phase2NodeOutput>>(response.text, {});
   const finalVote: NodeVote = parsed.finalVote === 'NEGATIVE' ? 'NEGATIVE' : 'AFFIRMATIVE';
   const mergedCitations = Array.from(
-    new Set([...(own.citedSources ?? []), ...(parsed.citedSources ?? [])])
+    new Set([...(own.citedSources ?? []), ...(Array.isArray(parsed.citedSources) ? parsed.citedSources : [])])
   ).slice(0, 8);
 
   return {
@@ -409,24 +472,45 @@ export async function runMagiDeliberationStream(
   const nodeOrder: MagiNodeId[] = ['BALTHASAR', 'CASPER', 'MELCHIOR'];
   const phase1Outputs = {} as Record<MagiNodeId, Phase1NodeOutput>;
   const enginesUsed = {} as Record<MagiNodeId, string>;
+  let phase1Failures = 0;
+  let firstPhase1Error: unknown = null;
 
   await Promise.all(
     nodeOrder.map(async (nodeId) => {
-      const res = await executePhase1Node(nodeId, dilemma, contextPayload, model);
-      phase1Outputs[nodeId] = res.output;
-      enginesUsed[nodeId] = res.engineUsed;
+      try {
+        const res = await executePhase1Node(nodeId, dilemma, contextPayload, model);
+        phase1Outputs[nodeId] = res.output;
+        enginesUsed[nodeId] = res.engineUsed;
+      } catch (err) {
+        phase1Failures += 1;
+        if (!firstPhase1Error) firstPhase1Error = err;
+        const formatted = formatGeminiError(err);
+        phase1Outputs[nodeId] = {
+          vote: 'NEGATIVE',
+          confidence: 50,
+          summary: `NODE FAULT (${formatted.status}): ${formatted.message}`,
+          arguments: [],
+          risks: ['Upstream AI node did not return a valid Phase 1 response.'],
+          citedSources: [],
+        };
+        enginesUsed[nodeId] = 'DEGRADED / FAULT';
+      }
       emit({
         type: 'PHASE_1_NODE_DONE',
         payload: {
           nodeId,
-          vote: res.output.vote,
-          confidence: res.output.confidence,
-          summary: res.output.summary,
-          engineLabel: res.engineUsed,
+          vote: phase1Outputs[nodeId].vote,
+          confidence: phase1Outputs[nodeId].confidence,
+          summary: phase1Outputs[nodeId].summary,
+          engineLabel: enginesUsed[nodeId],
         },
       });
     })
   );
+
+  if (phase1Failures === nodeOrder.length && firstPhase1Error) {
+    throw firstPhase1Error;
+  }
 
   emit({ type: 'PHASE_2_START', payload: { message: 'PHASE 2 // CROSS-NODE REBUTTAL & FINAL VOTE' } });
 
@@ -434,9 +518,20 @@ export async function runMagiDeliberationStream(
 
   await Promise.all(
     nodeOrder.map(async (nodeId) => {
-      const p2 = await executePhase2Node(nodeId, dilemma, contextPayload, phase1Outputs, model);
       const profile = NODE_PROFILES[nodeId];
       const p1 = phase1Outputs[nodeId];
+      let p2: Phase2NodeOutput;
+      try {
+        p2 = await executePhase2Node(nodeId, dilemma, contextPayload, phase1Outputs, model);
+      } catch (err) {
+        const formatted = formatGeminiError(err);
+        p2 = {
+          finalVote: p1.vote,
+          finalConfidence: p1.confidence,
+          rebuttal: `PHASE 2 FALLBACK (${formatted.status}): Retained Phase 1 vote due to upstream error — ${formatted.message}`,
+          citedSources: p1.citedSources,
+        };
+      }
       const result: NodeDeliberationResult = {
         nodeId,
         codeName: profile.codeName,

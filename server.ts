@@ -4,17 +4,18 @@ import path from 'path';
 import crypto from 'crypto';
 import mammoth from 'mammoth';
 import { Type } from '@google/genai';
-import { createServer as createViteServer } from 'vite';
 import {
   formatGeminiError,
   getGeminiClient,
   resolveAllowedModel,
+  safeParseJson,
   withRetry,
 } from './server/gemini.ts';
 import {
   buildApa7Citation,
   computeTokenOverlap,
   formatVerifiedEvidenceBlock,
+  mapWithConcurrency,
   searchAcademicEvidence,
   searchCrossRef,
   searchSemanticScholar,
@@ -41,6 +42,13 @@ const ALLOWED_TEMPLATES = new Set<SynthesisTemplate>([
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    next();
+  });
   app.use(express.json({ limit: '28mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -126,12 +134,12 @@ async function startServer() {
           })
         );
 
-        const parsed = JSON.parse(response.text ?? '{}') as {
+        const parsed = safeParseJson<{
           summary?: string;
           extractedText?: string;
           tablesCount?: number;
           keyTopics?: string[];
-        };
+        }>(response.text, {});
         summary = parsed.summary || 'PDF document processed via Gemini multimodal engine.';
         rawText = parsed.extractedText || '';
         tablesCount = Number(parsed.tablesCount) || 0;
@@ -156,6 +164,9 @@ async function startServer() {
                 ? Buffer.from(base64Data, 'base64').toString('utf-8')
                 : '';
           sizeBytes = Buffer.byteLength(rawText, 'utf-8');
+          if (sizeBytes > 20 * 1024 * 1024) {
+            return res.status(413).json({ error: 'Text document exceeds 20 MB tactical ingest limit.' });
+          }
         }
 
         if (!rawText.trim()) {
@@ -182,11 +193,11 @@ async function startServer() {
           })
         );
 
-        const parsed = JSON.parse(response.text ?? '{}') as {
+        const parsed = safeParseJson<{
           summary?: string;
           tablesCount?: number;
           keyTopics?: string[];
-        };
+        }>(response.text, {});
         summary = parsed.summary || 'Document indexed for MAGI deliberation context.';
         tablesCount = Number(parsed.tablesCount) || 0;
         keyTopics = Array.isArray(parsed.keyTopics) ? parsed.keyTopics.slice(0, 6) : [];
@@ -286,7 +297,7 @@ async function startServer() {
         })
       );
 
-      const extracted = JSON.parse(extractRes.text ?? '{}') as {
+      const extracted = safeParseJson<{
         citations?: Array<{
           rawCitation: string;
           extractedTitle?: string;
@@ -297,13 +308,16 @@ async function startServer() {
           suggestedApa7?: string;
         }>;
         overallAssessment?: string;
-      };
+      }>(extractRes.text, {});
 
       const rawList = (extracted.citations ?? []).slice(0, 12);
       const docTitles = Array.isArray(uploadedDocTitles) ? uploadedDocTitles : [];
 
-      const audited: AuditedCitation[] = await Promise.all(
-        rawList.map(async (item, idx): Promise<AuditedCitation> => {
+      const audited: AuditedCitation[] = await mapWithConcurrency(
+        rawList,
+        2,
+        250,
+        async (item, idx): Promise<AuditedCitation> => {
           const searchTerm = (
             item.extractedDoi ||
             item.extractedTitle ||
@@ -403,7 +417,7 @@ async function startServer() {
             sourceDatabase,
             verdictNote,
           };
-        })
+        }
       );
 
       const report: CitationAuditReport = {
@@ -446,10 +460,18 @@ async function startServer() {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
 
+    let clientClosed = false;
+    req.on('close', () => {
+      clientClosed = true;
+    });
+
     const sendEvent = (event: { type: string; payload: unknown }) => {
-      res.write(`data: ${JSON.stringify(event)}\n\n`);
+      if (!clientClosed && !res.writableEnded) {
+        res.write(`data: ${JSON.stringify(event)}\n\n`);
+      }
     };
 
     try {
@@ -563,13 +585,13 @@ async function startServer() {
         })
       );
 
-      const parsed = JSON.parse(response.text ?? '{}') as {
+      const parsed = safeParseJson<{
         title?: string;
         subtitle?: string;
         executiveSummary?: string;
         sections?: Array<{ heading: string; body: string }>;
         referencesApa7?: string[];
-      };
+      }>(response.text, {});
 
       // Strictly keep verified APA 7 references from CrossRef/Semantic Scholar plus uploaded docs
       const canonicalRefs = papers.map((p) => p.apa7);
@@ -600,7 +622,26 @@ async function startServer() {
     }
   });
 
+  // JSON error handler for oversized payloads (413) and malformed JSON (400)
+  app.use(
+    (
+      err: { status?: number; type?: string; message?: string },
+      _req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (err?.type === 'entity.too.large' || err?.status === 413) {
+        return res.status(413).json({ error: 'Request payload exceeds 28 MB server limit (max 20 MB file).' });
+      }
+      if (err?.type === 'entity.parse.failed' || err?.status === 400) {
+        return res.status(400).json({ error: 'Malformed JSON request body.' });
+      }
+      return next(err);
+    }
+  );
+
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

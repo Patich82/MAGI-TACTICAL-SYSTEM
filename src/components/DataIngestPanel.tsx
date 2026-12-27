@@ -62,10 +62,18 @@ export const DataIngestPanel: React.FC<DataIngestPanelProps> = ({
   const activeCount = documents.filter((d) => d.active).length;
   const inspectedDoc = documents.find((d) => d.id === inspectDocId) ?? documents[0] ?? null;
 
+  const MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024;
+
   const ingestFile = async (file: File) => {
     const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
     if (!['pdf', 'docx', 'txt', 'md'].includes(ext)) {
       setErrorMsg(`REJECTED [${file.name}]: Supported formats are .pdf, .docx, .txt, .md`);
+      return;
+    }
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      setErrorMsg(
+        `REJECTED [${file.name}]: File size (${formatBytes(file.size)}) exceeds the 20 MB tactical ingest limit.`
+      );
       return;
     }
 
@@ -87,9 +95,12 @@ export const DataIngestPanel: React.FC<DataIngestPanelProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(bodyPayload),
       });
-      const data = (await res.json()) as { document?: IngestedDocument; error?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        document?: IngestedDocument;
+        error?: string;
+      };
       if (!res.ok || !data.document) {
-        throw new Error(data.error || `Failed to ingest ${file.name}`);
+        throw new Error(data.error || `Failed to ingest ${file.name} (HTTP ${res.status})`);
       }
 
       onAddDocument(data.document);
@@ -121,9 +132,12 @@ export const DataIngestPanel: React.FC<DataIngestPanelProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ filename, textContent: pasteContent.trim(), model }),
       });
-      const data = (await res.json()) as { document?: IngestedDocument; error?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        document?: IngestedDocument;
+        error?: string;
+      };
       if (!res.ok || !data.document) {
-        throw new Error(data.error || 'Failed to index pasted text.');
+        throw new Error(data.error || `Failed to index pasted text (HTTP ${res.status}).`);
       }
       onAddDocument(data.document);
       setInspectDocId(data.document.id);
