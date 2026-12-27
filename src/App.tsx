@@ -76,7 +76,7 @@ function computeEffectiveConsensus(
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('MAGI_CORE');
-  const [model, setModel] = useState<AllowedModel>('gemini-4-hydrogen');
+  const [model, setModel] = useState<AllowedModel>('gemini-3.1-flash-lite');
   const [academicGroundingEnabled, setAcademicGroundingEnabled] = useState<boolean>(true);
   const [dilemma, setDilemma] = useState<string>(QUICK_SCENARIOS[0]);
 
@@ -272,70 +272,91 @@ export default function App() {
 
       const decoder = new TextDecoder();
       let buffer = '';
+      let receivedComplete = false;
+
+      const processChunk = (chunk: string) => {
+        const lines = chunk
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l.startsWith('data:'));
+        if (lines.length === 0) return;
+
+        const jsonStr = lines.map((l) => l.replace(/^data:\s*/, '')).join('\n');
+        let evt: { type: string; payload: Record<string, unknown> };
+        try {
+          evt = JSON.parse(jsonStr) as { type: string; payload: Record<string, unknown> };
+        } catch {
+          return;
+        }
+
+        if (evt.type === 'PHASE_0_START') {
+          setPhaseStatusLabel(String(evt.payload.message || 'PHASE 0 // ACADEMIC GROUNDING...'));
+        } else if (evt.type === 'PHASE_0_COMPLETE') {
+          const papers = (evt.payload.verifiedEvidence as VerifiedPaper[]) ?? [];
+          if (papers.length > 0) {
+            setVerifiedEvidence(papers);
+          }
+          setPhaseStatusLabel(
+            `PHASE 0 COMPLETE // ${papers.length} VERIFIED PAPERS INJECTED INTO [VERIFIED_EVIDENCE]`
+          );
+        } else if (evt.type === 'PHASE_1_START') {
+          setPhaseStatusLabel('PHASE 1 // INDEPENDENT TRI-NODE EVALUATION IN PROGRESS...');
+        } else if (evt.type === 'PHASE_1_NODE_DONE') {
+          const nodeId = evt.payload.nodeId as MagiNodeId;
+          const vote = evt.payload.vote as NodeVisualState;
+          setBaseNodeStates((prev) => ({ ...prev, [nodeId]: vote }));
+          setPhaseStatusLabel(`PHASE 1 // ${nodeId} REGISTERED ${vote}`);
+        } else if (evt.type === 'PHASE_2_START') {
+          setBaseNodeStates({
+            BALTHASAR: 'DELIBERATING',
+            CASPER: 'DELIBERATING',
+            MELCHIOR: 'DELIBERATING',
+          });
+          setPhaseStatusLabel('PHASE 2 // CROSS-NODE REBUTTAL & FINAL BINDING VOTE...');
+        } else if (evt.type === 'PHASE_2_NODE_DONE') {
+          const nodeId = evt.payload.nodeId as MagiNodeId;
+          const result = evt.payload.result as NodeDeliberationResult;
+          setNodeResults((prev) => ({ ...prev, [nodeId]: result }));
+          setBaseNodeStates((prev) => ({ ...prev, [nodeId]: result.finalVote }));
+        } else if (evt.type === 'COMPLETE') {
+          receivedComplete = true;
+          const record = evt.payload as unknown as DeliberationRecord;
+          setLatestDeliberation(record);
+          setNodeResults(record.nodes);
+          setBaseNodeStates({
+            BALTHASAR: record.nodes.BALTHASAR.finalVote,
+            CASPER: record.nodes.CASPER.finalVote,
+            MELCHIOR: record.nodes.MELCHIOR.finalVote,
+          });
+          setHistory((prev) => [record, ...prev].slice(0, 8));
+          setPhaseStatusLabel(`DELIBERATION COMPLETE // ${record.consensusLabel}`);
+        } else if (evt.type === 'ERROR') {
+          throw new Error(String(evt.payload.message || 'MAGI core encountered an error.'));
+        }
+      };
 
       while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) {
+          buffer += decoder.decode();
+          if (buffer.trim()) {
+            for (const chunk of buffer.split(/\r?\n\r?\n/)) {
+              processChunk(chunk);
+            }
+          }
+          break;
+        }
         buffer += decoder.decode(value, { stream: true });
 
-        const parts = buffer.split('\n\n');
+        const parts = buffer.split(/\r?\n\r?\n/);
         buffer = parts.pop() || '';
-
         for (const chunk of parts) {
-          const line = chunk.trim();
-          if (!line.startsWith('data:')) continue;
-          const jsonStr = line.replace(/^data:\s*/, '');
-          let evt: { type: string; payload: Record<string, unknown> };
-          try {
-            evt = JSON.parse(jsonStr) as { type: string; payload: Record<string, unknown> };
-          } catch {
-            continue;
-          }
-
-          if (evt.type === 'PHASE_0_START') {
-            setPhaseStatusLabel(String(evt.payload.message || 'PHASE 0 // ACADEMIC GROUNDING...'));
-          } else if (evt.type === 'PHASE_0_COMPLETE') {
-            const papers = (evt.payload.verifiedEvidence as VerifiedPaper[]) ?? [];
-            if (papers.length > 0) {
-              setVerifiedEvidence(papers);
-            }
-            setPhaseStatusLabel(
-              `PHASE 0 COMPLETE // ${papers.length} VERIFIED PAPERS INJECTED INTO [VERIFIED_EVIDENCE]`
-            );
-          } else if (evt.type === 'PHASE_1_START') {
-            setPhaseStatusLabel('PHASE 1 // INDEPENDENT TRI-NODE EVALUATION IN PROGRESS...');
-          } else if (evt.type === 'PHASE_1_NODE_DONE') {
-            const nodeId = evt.payload.nodeId as MagiNodeId;
-            const vote = evt.payload.vote as NodeVisualState;
-            setBaseNodeStates((prev) => ({ ...prev, [nodeId]: vote }));
-            setPhaseStatusLabel(`PHASE 1 // ${nodeId} REGISTERED ${vote}`);
-          } else if (evt.type === 'PHASE_2_START') {
-            setBaseNodeStates({
-              BALTHASAR: 'DELIBERATING',
-              CASPER: 'DELIBERATING',
-              MELCHIOR: 'DELIBERATING',
-            });
-            setPhaseStatusLabel('PHASE 2 // CROSS-NODE REBUTTAL & FINAL BINDING VOTE...');
-          } else if (evt.type === 'PHASE_2_NODE_DONE') {
-            const nodeId = evt.payload.nodeId as MagiNodeId;
-            const result = evt.payload.result as NodeDeliberationResult;
-            setNodeResults((prev) => ({ ...prev, [nodeId]: result }));
-            setBaseNodeStates((prev) => ({ ...prev, [nodeId]: result.finalVote }));
-          } else if (evt.type === 'COMPLETE') {
-            const record = evt.payload as unknown as DeliberationRecord;
-            setLatestDeliberation(record);
-            setNodeResults(record.nodes);
-            setBaseNodeStates({
-              BALTHASAR: record.nodes.BALTHASAR.finalVote,
-              CASPER: record.nodes.CASPER.finalVote,
-              MELCHIOR: record.nodes.MELCHIOR.finalVote,
-            });
-            setHistory((prev) => [record, ...prev].slice(0, 8));
-            setPhaseStatusLabel(`DELIBERATION COMPLETE // ${record.consensusLabel}`);
-          } else if (evt.type === 'ERROR') {
-            throw new Error(String(evt.payload.message || 'MAGI core encountered an error.'));
-          }
+          processChunk(chunk);
         }
+      }
+
+      if (!receivedComplete) {
+        throw new Error('MAGI telemetry stream closed before completing final consensus. Retry the evaluation.');
       }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
@@ -473,8 +494,8 @@ export default function App() {
               onChange={(e) => setModel(e.target.value as AllowedModel)}
               className="bg-[#0a0a0a] border border-[#fca311] px-2.5 py-1.5 text-[11px] font-nerv-mono text-[#fca311] tracking-[0.08em] uppercase focus:outline-none cursor-pointer"
             >
-              <option value="gemini-4-hydrogen">GEMINI-4-HYDROGEN (DEFAULT)</option>
               <option value="gemini-3.1-flash-lite">GEMINI-3.1-FLASH-LITE (FAST)</option>
+              <option value="gemini-4-hydrogen">GEMINI-4-HYDROGEN (DEEP)</option>
             </select>
           </div>
         </div>

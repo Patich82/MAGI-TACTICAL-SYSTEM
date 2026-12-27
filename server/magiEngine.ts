@@ -1,4 +1,4 @@
-import { Type } from '@google/genai';
+import { ThinkingLevel, Type } from '@google/genai';
 import { formatGeminiError, getGeminiClient, safeParseJson, withRetry } from './gemini.ts';
 import { formatVerifiedEvidenceBlock, searchAcademicEvidence } from './academic.ts';
 import type {
@@ -68,37 +68,74 @@ export interface Phase2NodeOutput {
   citedSources: string[];
 }
 
+function getNodeThinkingConfig(model: AllowedModel) {
+  return model === 'gemini-4-hydrogen'
+    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+    : {};
+}
+
+function withNodeTimeout<T>(promise: Promise<T>, timeoutMs = 28000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error(`Upstream AI provider timed out after ${Math.round(timeoutMs / 1000)}s`);
+      err.name = 'AbortError';
+      reject(err);
+    }, timeoutMs);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function getNodeTimeoutMs(model: AllowedModel): number {
+  return model === 'gemini-4-hydrogen' ? 110000 : 30000;
+}
+
 export async function extractAcademicQueries(
   dilemma: string,
-  model: AllowedModel
+  _model: AllowedModel
 ): Promise<string[]> {
-  const ai = getGeminiClient();
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model,
-      contents: `Extract 2 to 3 concise, high-signal English academic literature search queries (3-7 words each) suitable for CrossRef and Semantic Scholar to gather peer-reviewed evidence for the following deliberation dilemma:\n\n"${dilemma}"`,
-      config: {
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            queries: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
+  try {
+    const ai = getGeminiClient();
+    const response = await withNodeTimeout(
+      withRetry(() =>
+        ai.models.generateContent({
+          model: 'gemini-3.1-flash-lite',
+          contents: `Extract 2 to 3 concise, high-signal English academic literature search queries (3-7 words each) suitable for CrossRef and Semantic Scholar to gather peer-reviewed evidence for the following deliberation dilemma:\n\n"${dilemma}"`,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                queries: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                },
+              },
+              required: ['queries'],
             },
           },
-          required: ['queries'],
-        },
-      },
-    })
-  );
+        })
+      ),
+      15000
+    );
 
-  const parsed = safeParseJson<{ queries?: string[] }>(response.text, {});
-  const list = (parsed.queries ?? [])
-    .map((q) => q.trim())
-    .filter((q) => q.length >= 3)
-    .slice(0, 3);
-  return list.length > 0 ? list : [dilemma.slice(0, 100)];
+    const parsed = safeParseJson<{ queries?: string[] }>(response.text, {});
+    const list = (parsed.queries ?? [])
+      .map((q) => q.trim())
+      .filter((q) => q.length >= 3)
+      .slice(0, 3);
+    return list.length > 0 ? list : [dilemma.slice(0, 100)];
+  } catch {
+    return [dilemma.slice(0, 100)];
+  }
 }
 
 function buildContextPayload(docs: ActiveDocContext[], evidence: VerifiedPaper[], academicGrounding: boolean): string {
@@ -126,15 +163,27 @@ function buildContextPayload(docs: ActiveDocContext[], evidence: VerifiedPaper[]
   return parts.join('\n\n');
 }
 
+const ALLOWED_MOONSHOT_HOSTS = new Set(['api.moonshot.cn', 'api.moonshot.ai']);
+
 function resolveMoonshotChatEndpoint(): string {
+  const fallback = 'https://api.moonshot.cn/v1/chat/completions';
   const rawBase = (process.env.MOONSHOT_BASE_URL || 'https://api.moonshot.cn/v1').trim();
-  const cleanBase = rawBase
-    .replace(/\/+$/, '')
-    .replace(/\/chat\/completions$/i, '')
-    .replace(/\/v1\/v1$/i, '/v1');
-  return cleanBase.endsWith('/v1')
-    ? `${cleanBase}/chat/completions`
-    : `${cleanBase}/v1/chat/completions`;
+  try {
+    const parsed = new URL(rawBase);
+    if (parsed.protocol !== 'https:' || !ALLOWED_MOONSHOT_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return fallback;
+    }
+    const cleanPath = parsed.pathname
+      .replace(/\/+$/, '')
+      .replace(/\/chat\/completions$/i, '')
+      .replace(/\/v1\/v1$/i, '/v1');
+    const finalPath = cleanPath.endsWith('/v1')
+      ? `${cleanPath}/chat/completions`
+      : `${cleanPath || ''}/v1/chat/completions`;
+    return `${parsed.origin}${finalPath}`;
+  } catch {
+    return fallback;
+  }
 }
 
 function getMoonshotApiKey(): string | undefined {
@@ -253,27 +302,31 @@ async function executePhase1Node(
   }
 
   const ai = getGeminiClient();
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model,
-      contents: prompt,
-      config: {
-        systemInstruction: profile.systemDirective,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            vote: { type: Type.STRING, enum: ['AFFIRMATIVE', 'NEGATIVE'] },
-            confidence: { type: Type.INTEGER },
-            summary: { type: Type.STRING },
-            arguments: { type: Type.ARRAY, items: { type: Type.STRING } },
-            risks: { type: Type.ARRAY, items: { type: Type.STRING } },
-            citedSources: { type: Type.ARRAY, items: { type: Type.STRING } },
+  const response = await withNodeTimeout(
+    withRetry(() =>
+      ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          ...getNodeThinkingConfig(model),
+          systemInstruction: profile.systemDirective,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              vote: { type: Type.STRING, enum: ['AFFIRMATIVE', 'NEGATIVE'] },
+              confidence: { type: Type.INTEGER },
+              summary: { type: Type.STRING },
+              arguments: { type: Type.ARRAY, items: { type: Type.STRING } },
+              risks: { type: Type.ARRAY, items: { type: Type.STRING } },
+              citedSources: { type: Type.ARRAY, items: { type: Type.STRING } },
+            },
+            required: ['vote', 'confidence', 'summary', 'arguments', 'risks', 'citedSources'],
           },
-          required: ['vote', 'confidence', 'summary', 'arguments', 'risks', 'citedSources'],
         },
-      },
-    })
+      })
+    ),
+    getNodeTimeoutMs(model)
   );
 
   const parsed = safeParseJson<Partial<Phase1NodeOutput>>(response.text, {});
@@ -360,25 +413,29 @@ async function executePhase2Node(
   }
 
   const ai = getGeminiClient();
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model,
-      contents: prompt,
-      config: {
-        systemInstruction: profile.systemDirective,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            finalVote: { type: Type.STRING, enum: ['AFFIRMATIVE', 'NEGATIVE'] },
-            finalConfidence: { type: Type.INTEGER },
-            rebuttal: { type: Type.STRING },
-            citedSources: { type: Type.ARRAY, items: { type: Type.STRING } },
+  const response = await withNodeTimeout(
+    withRetry(() =>
+      ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          ...getNodeThinkingConfig(model),
+          systemInstruction: profile.systemDirective,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              finalVote: { type: Type.STRING, enum: ['AFFIRMATIVE', 'NEGATIVE'] },
+              finalConfidence: { type: Type.INTEGER },
+              rebuttal: { type: Type.STRING },
+              citedSources: { type: Type.ARRAY, items: { type: Type.STRING } },
+            },
+            required: ['finalVote', 'finalConfidence', 'rebuttal', 'citedSources'],
           },
-          required: ['finalVote', 'finalConfidence', 'rebuttal', 'citedSources'],
         },
-      },
-    })
+      })
+    ),
+    getNodeTimeoutMs(model)
   );
 
   const parsed = safeParseJson<Partial<Phase2NodeOutput>>(response.text, {});

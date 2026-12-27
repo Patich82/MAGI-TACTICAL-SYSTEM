@@ -45,7 +45,6 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
     next();
   });
@@ -464,9 +463,17 @@ async function startServer() {
     res.flushHeaders?.();
 
     let clientClosed = false;
-    req.on('close', () => {
-      clientClosed = true;
+    res.on('close', () => {
+      if (!res.writableFinished) {
+        clientClosed = true;
+      }
     });
+
+    const heartbeat = setInterval(() => {
+      if (!clientClosed && !res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 8000);
 
     const sendEvent = (event: { type: string; payload: unknown }) => {
       if (!clientClosed && !res.writableEnded) {
@@ -493,11 +500,14 @@ async function startServer() {
         },
         sendEvent
       );
-      res.end();
     } catch (err) {
       const formatted = formatGeminiError(err);
       sendEvent({ type: 'ERROR', payload: { message: formatted.message } });
-      res.end();
+    } finally {
+      clearInterval(heartbeat);
+      if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 

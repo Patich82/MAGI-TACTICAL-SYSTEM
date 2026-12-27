@@ -32,7 +32,7 @@ export function resolveAllowedModel(requested?: unknown): AllowedModel {
   if (typeof requested === 'string' && ALLOWED_MODELS.has(requested as AllowedModel)) {
     return requested as AllowedModel;
   }
-  return 'gemini-4-hydrogen';
+  return 'gemini-3.1-flash-lite';
 }
 
 export async function withRetry<T>(
