@@ -1,0 +1,139 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-nerv-mono: 'Share Tech Mono', ui-monospace, SFMono-Regular, monospace;
+    --font-nerv-display: 'Teko', Impact, sans-serif;
+  }
+
+  html,
+  body {
+    background-color: #060606;
+    color: #fca311;
+    font-family: var(--font-nerv-mono);
+    overflow-x: hidden;
+  }
+}
+
+.font-nerv-display {
+  font-family: var(--font-nerv-display);
+}
+
+.font-nerv-mono {
+  font-family: var(--font-nerv-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle CRT scanline texture overlay */
+.nerv-scanlines {
+  background-image: repeating-linear-gradient(
+    to bottom,
+    rgba(252, 163, 17, 0.03) 0px,
+    rgba(252, 163, 17, 0.03) 1px,
+    transparent 1px,
+    transparent 4px
+  );
+}
+
+/* Exact MAGI polygonal geometries */
+.clip-balthasar {
+  clip-path: polygon(0% 0%, 100% 0%, 100% 75%, 75% 100%, 25% 100%, 0% 75%);
+}
+
+.clip-casper {
+  clip-path: polygon(0% 0%, 75% 0%, 100% 35%, 100% 100%, 0% 100%);
+}
+
+.clip-melchior {
+  clip-path: polygon(25% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 35%);
+}
+
+/* Double-bordered NERV tactical frames */
+.nerv-double-amber {
+  border: 2px solid #fca311;
+  box-shadow: inset 0 0 0 2px #060606, inset 0 0 0 4px #fca311;
+}
+
+.nerv-double-green {
+  border: 2px solid #5bf794;
+  box-shadow: inset 0 0 0 2px #060606, inset 0 0 0 4px #5bf794;
+}
+
+.nerv-double-red {
+  border: 2px solid #ff1e38;
+  box-shadow: inset 0 0 0 2px #060606, inset 0 0 0 4px #ff1e38;
+}
+
+.nerv-double-yellow {
+  border: 2px solid #ffb703;
+  box-shadow: inset 0 0 0 2px #060606, inset 0 0 0 4px #ffb703;
+}
+
+@keyframes magiDeliberatePulse {
+  0%,
+  100% {
+    opacity: 1;
+    filter: brightness(1);
+  }
+  50% {
+    opacity: 0.78;
+    filter: brightness(1.18);
+  }
+}
+
+@keyframes magiLockoutStrobe {
+  0%,
+  49% {
+    background-color: #ff1e38;
+    color: #060606;
+  }
+  50%,
+  100% {
+    background-color: #0a0a0a;
+    color: #ff1e38;
+  }
+}
+
+@keyframes magiHoldPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.65;
+  }
+}
+
+.animate-magi-deliberating {
+  animation: magiDeliberatePulse 0.9s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-magi-lockout {
+  animation: magiLockoutStrobe 0.36s steps(1, end) infinite;
+}
+
+.animate-magi-hold {
+  animation: magiHoldPulse 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-magi-deliberating,
+  .animate-magi-lockout,
+  .animate-magi-hold {
+    animation: none;
+  }
+}
+
+/* Custom slim NERV scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0a0a0a;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #fca311;
+}

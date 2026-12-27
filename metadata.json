@@ -1,0 +1,8 @@
+{
+  "name": "MAGI Tactical System",
+  "description": "NERV MAGI tri-node deliberation console with multimodal document ingestion, CrossRef and Semantic Scholar academic grounding, APA 7 citation auditing, and structured document synthesis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
